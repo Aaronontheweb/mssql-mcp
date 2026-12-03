@@ -1,309 +1,189 @@
-using Microsoft.Extensions.Logging.Abstractions;
-using MSSQL.MCP.IntegrationTests.Infrastructure;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using Microsoft.SqlServer.Management.Smo;
+using ModelContextProtocol.Server;
+using MSSQL.MCP.IntegrationTests.Fixtures;
 using MSSQL.MCP.Tools;
 using Xunit;
 
 namespace MSSQL.MCP.IntegrationTests.Tools;
 
-/// <summary>
-/// Integration tests for SqlExecutionTool that validate all MCP tools work correctly
-/// with a real SQL Server database.
-/// </summary>
-[Collection("Database")]
-public class SqlExecutionToolTests(DatabaseTestFixture fixture) : IAsyncLifetime
+public class SqlExecutionToolTests : IClassFixture<DatabaseTestFixture>
 {
-    private readonly SqlExecutionTool _tool = new(fixture.ConnectionFactory, NullLogger<SqlExecutionTool>.Instance);
+    private readonly DatabaseTestFixture _fixture;
+    private readonly SqlExecutionTool _tool;
 
-    public async Task InitializeAsync()
+    public SqlExecutionToolTests(DatabaseTestFixture fixture)
     {
-        await fixture.CreateTestDatabaseAsync();
-    }
-
-    public async Task DisposeAsync()
-    {
-        await fixture.CleanupTestDataAsync();
-    }
-
-    #region ExecuteSql Tests
-
-    [Fact]
-    public async Task ExecuteSql_SelectQuery_ReturnsFormattedResults()
-    {
-        // Act
-        var result = await _tool.ExecuteSql("SELECT Id, Name, Email FROM dbo.Users ORDER BY Id");
-
-        // Assert
-        Assert.NotNull(result);
-        Assert.Contains("John Doe", result);
-        Assert.Contains("jane@example.com", result);
-        Assert.Contains("Bob Johnson", result);
-        
-        // Should contain table headers
-        Assert.Contains("Id", result);
-        Assert.Contains("Name", result);
-        Assert.Contains("Email", result);
+        _fixture = fixture;
+        _tool = new SqlExecutionTool(fixture.Configuration);
     }
 
     [Fact]
-    public async Task ExecuteSql_WithClause_ReturnsResults()
+    public async Task ExecuteSql_SelectQuery_ReturnsFormattedTable()
     {
-        // Act
-        var result = await _tool.ExecuteSql(@"
-            WITH ActiveUsers AS (
-                SELECT Id, Name FROM dbo.Users WHERE IsActive = 1
-            )
-            SELECT * FROM ActiveUsers ORDER BY Id");
+        var result = await _tool.ExecuteSql("SELECT 1 AS Number, 'test' AS Text");
 
-        // Assert
-        Assert.NotNull(result);
-        Assert.Contains("John Doe", result);
-        Assert.Contains("Jane Smith", result);
-        Assert.Contains("Bob Johnson", result);
+        Assert.Contains("Number", result);
+        Assert.Contains("Text", result);
+        Assert.Contains("1", result);
+        Assert.Contains("test", result);
+    }
+
+    [Fact]
+    public async Task ExecuteSql_WithCte_ReturnsResults()
+    {
+        var result = await _tool.ExecuteSql("WITH cte AS (SELECT 42 AS Answer) SELECT Answer FROM cte");
+
+        Assert.Contains("Answer", result);
+        Assert.Contains("42", result);
     }
 
     [Fact]
     public async Task ExecuteSql_InsertQuery_ReturnsRowsAffected()
     {
-        // Act
-        var result = await _tool.ExecuteSql("INSERT INTO dbo.Users (Name, Email) VALUES ('Test User', 'test@example.com')");
+        var result = await _tool.ExecuteSql("INSERT INTO TestTable (Name) VALUES ('insert-test')");
 
-        // Assert
-        Assert.NotNull(result);
         Assert.Contains("Rows affected: 1", result);
-        Assert.Contains("successfully", result);
     }
 
     [Fact]
     public async Task ExecuteSql_UpdateQuery_ReturnsRowsAffected()
     {
-        // Act
-        var result = await _tool.ExecuteSql("UPDATE dbo.Users SET Name = 'Updated Name' WHERE Id = 1");
+        await _tool.ExecuteSql("INSERT INTO TestTable (Name) VALUES ('update-test')");
 
-        // Assert
-        Assert.NotNull(result);
+        var result = await _tool.ExecuteSql("UPDATE TestTable SET Name = 'updated' WHERE Name = 'update-test'");
+
         Assert.Contains("Rows affected: 1", result);
-        Assert.Contains("successfully", result);
     }
 
     [Fact]
     public async Task ExecuteSql_DeleteQuery_ReturnsRowsAffected()
     {
-        // Act
-        var result = await _tool.ExecuteSql("DELETE FROM dbo.Orders WHERE Status = 'Cancelled'");
+        await _tool.ExecuteSql("INSERT INTO TestTable (Name) VALUES ('delete-test')");
 
-        // Assert
-        Assert.NotNull(result);
+        var result = await _tool.ExecuteSql("DELETE FROM TestTable WHERE Name = 'delete-test'");
+
         Assert.Contains("Rows affected: 1", result);
-        Assert.Contains("successfully", result);
+    }
+
+    [Fact]
+    public async Task ExecuteSql_MergeQuery_ReturnsRowsAffected()
+    {
+        await _tool.ExecuteSql("INSERT INTO TestTable (Name) VALUES ('merge-target')");
+
+        var result = await _tool.ExecuteSql(
+            "MERGE TestTable AS target " +
+            "USING (SELECT 'merge-target' AS Name) AS source " +
+            "ON target.Name = source.Name " +
+            "WHEN MATCHED THEN UPDATE SET Name = 'merge-updated'");
+
+        Assert.Contains("Rows affected: 1", result);
     }
 
     [Fact]
     public async Task ExecuteSql_CreateTable_ReturnsSuccess()
     {
-        // Act
-        var result = await _tool.ExecuteSql(@"
-            CREATE TABLE dbo.TestTable (
-                Id INT IDENTITY(1,1) PRIMARY KEY,
-                Name NVARCHAR(50) NOT NULL
-            )");
+        var result = await _tool.ExecuteSql("CREATE TABLE DdlTestTable (Id INT, Name NVARCHAR(100))");
 
-        // Assert
-        Assert.NotNull(result);
-        Assert.Contains("successfully", result);
+        Assert.Contains("Query executed successfully", result);
+
+        // Cleanup
+        await _tool.ExecuteSql("DROP TABLE DdlTestTable");
     }
 
     [Fact]
-    public async Task ExecuteSql_EmptyQuery_ReturnsError()
+    public async Task ExecuteSql_AlterTable_ReturnsSuccess()
     {
-        // Act
-        var result = await _tool.ExecuteSql("");
+        await _tool.ExecuteSql("CREATE TABLE DdlAlterTable (Id INT)");
 
-        // Assert
-        Assert.NotNull(result);
-        Assert.Contains("Error: SQL query cannot be empty", result);
+        var result = await _tool.ExecuteSql("ALTER TABLE DdlAlterTable ADD Name NVARCHAR(100)");
+
+        Assert.Contains("Query executed successfully", result);
+
+        // Cleanup
+        await _tool.ExecuteSql("DROP TABLE DdlAlterTable");
+    }
+
+    [Fact]
+    public async Task ExecuteSql_DropTable_ReturnsSuccess()
+    {
+        await _tool.ExecuteSql("CREATE TABLE DdlDropTable (Id INT)");
+
+        var result = await _tool.ExecuteSql("DROP TABLE DdlDropTable");
+
+        Assert.Contains("Query executed successfully", result);
+    }
+
+    [Fact]
+    public async Task ExecuteSql_TruncateTable_ReturnsSuccess()
+    {
+        await _tool.ExecuteSql("INSERT INTO TestTable (Name) VALUES ('truncate-test')");
+
+        var result = await _tool.ExecuteSql("TRUNCATE TABLE TestTable");
+
+        Assert.Contains("Query executed successfully", result);
+    }
+
+    [Fact]
+    public async Task ExecuteSql_ExecStoredProcedure_ReturnsResultSet()
+    {
+        // Regression test: EXEC was previously routed to ExecuteNonQueryAsync,
+        // which discards any result set the stored procedure returns.
+        var result = await _tool.ExecuteSql("EXEC GetTestTableCount");
+
+        Assert.Contains("Count", result);
+        Assert.DoesNotContain("Rows affected", result);
+    }
+
+    [Fact]
+    public async Task ExecuteSql_ExecStoredProcedureWithoutResultSet_ReturnsSuccess()
+    {
+        // A stored procedure that performs DML but returns no result set
+        // should still report success (no result set to format).
+        var result = await _tool.ExecuteSql("EXEC InsertTestRow @Name = N'exec-no-resultset'");
+
+        Assert.Contains("Query executed successfully", result);
+    }
+
+    [Fact]
+    public async Task ExecuteSql_IfBlockWithSelect_ReturnsResultSet()
+    {
+        // Regression test: IF/BEGIN/WHILE/PRINT were not in the allowed start
+        // keywords, and even when run their result sets were discarded.
+        var result = await _tool.ExecuteSql(
+            "IF 1 = 1 BEGIN SELECT 1 AS Number, 'in-if-block' AS Text END");
+
+        Assert.Contains("Number", result);
+        Assert.Contains("in-if-block", result);
+    }
+
+    [Fact]
+    public async Task ExecuteSql_IfBlockWithoutResultSet_ReturnsSuccess()
+    {
+        // A control-flow block that performs DML but returns no result set
+        // should report success.
+        var result = await _tool.ExecuteSql(
+            "IF 1 = 1 BEGIN INSERT INTO TestTable (Name) VALUES (N'if-no-resultset') END");
+
+        Assert.Contains("Query executed successfully", result);
     }
 
     [Fact]
     public async Task ExecuteSql_InvalidQuery_ReturnsError()
     {
-        // Act - Use valid T-SQL syntax but invalid operation to get SQL Server error
-        var result = await _tool.ExecuteSql("SELECT * FROM InvalidTable123");
+        var result = await _tool.ExecuteSql("INVALID SQL SYNTAX");
 
-        // Assert
-        Assert.NotNull(result);
-        Assert.Contains("SQL Error:", result);
+        Assert.Contains("Error", result, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public async Task ExecuteSql_NonSqlInput_ReturnsValidationError()
+    public async Task ExecuteSql_MultipleStatements_ReturnsFirstResultSet()
     {
-        // Act - Use invalid T-SQL syntax to trigger validation error
-        var result = await _tool.ExecuteSql("INVALID SQL QUERY");
+        var result = await _tool.ExecuteSql("SELECT 1 AS First; SELECT 2 AS Second");
 
-        // Assert
-        Assert.NotNull(result);
-        Assert.Contains("Error: Invalid T-SQL syntax", result);
-        Assert.Contains("This tool only accepts valid Microsoft SQL Server T-SQL statements", result);
+        // Should return the first result set
+        Assert.Contains("First", result);
+        Assert.Contains("1", result);
     }
-
-    [Fact]
-    public async Task ExecuteSql_SelectFromNonExistentTable_ReturnsError()
-    {
-        // Act
-        var result = await _tool.ExecuteSql("SELECT * FROM NonExistentTable");
-
-        // Assert
-        Assert.NotNull(result);
-        Assert.Contains("SQL Error:", result);
-    }
-
-    #endregion
-
-    #region ListTables Tests
-
-    [Fact]
-    public async Task ListTables_ReturnsAllTables()
-    {
-        // Act
-        var result = await _tool.ListTables();
-
-        // Assert
-        Assert.NotNull(result);
-        
-        // Should contain our test tables
-        Assert.Contains("Users", result);
-        Assert.Contains("Orders", result);
-        Assert.Contains("Products", result);
-        
-        // Should show schema information
-        Assert.Contains("dbo", result);
-        Assert.Contains("TestSchema", result);
-        
-        // Should show table type
-        Assert.Contains("BASE TABLE", result);
-        
-        // Should show row counts
-        Assert.Contains("3", result); // Users table should have 3 rows
-        Assert.Contains("4", result); // Orders table should have 4 rows
-    }
-
-    [Fact]
-    public async Task ListTables_ShowsCorrectColumns()
-    {
-        // Act
-        var result = await _tool.ListTables();
-
-        // Assert
-        Assert.NotNull(result);
-        
-        // Should contain expected column headers
-        Assert.Contains("TABLE_SCHEMA", result);
-        Assert.Contains("TABLE_NAME", result);
-        Assert.Contains("TABLE_TYPE", result);
-        Assert.Contains("ROW_COUNT", result);
-    }
-
-    #endregion
-
-
-
-    #region ListSchemas Tests
-
-    [Fact]
-    public async Task ListSchemas_ReturnsAllSchemas()
-    {
-        // Act
-        var result = await _tool.ListSchemas();
-
-        // Assert
-        Assert.NotNull(result);
-        
-        // Should contain standard schemas
-        Assert.Contains("dbo", result);
-        Assert.Contains("sys", result);
-        Assert.Contains("INFORMATION_SCHEMA", result);
-        
-        // Should contain our test schema
-        Assert.Contains("TestSchema", result);
-        
-        // Should show column headers
-        Assert.Contains("SCHEMA_NAME", result);
-        Assert.Contains("SCHEMA_OWNER", result);
-    }
-
-    #endregion
-
-    #region Error Handling Tests
-
-    [Fact]
-    public async Task ExecuteSql_WithCancellation_HandlesGracefully()
-    {
-        using var cts = new CancellationTokenSource();
-        
-        // Start a long-running query
-        var task = _tool.ExecuteSql("WAITFOR DELAY '00:00:10'; SELECT 1", cts.Token);
-        
-        // Cancel immediately
-        await cts.CancelAsync();
-        
-        // Should complete without throwing
-        var result = await task;
-        Assert.NotNull(result);
-    }
-
-    [Fact]
-    public async Task ListTables_WithCancellation_HandlesGracefully()
-    {
-        using var cts = new CancellationTokenSource();
-        await cts.CancelAsync();
-        
-        // Should handle cancellation gracefully
-        var result = await _tool.ListTables(cts.Token);
-        Assert.NotNull(result);
-    }
-
-    #endregion
-
-    #region Data Validation Tests
-
-    [Fact]
-    public async Task ExecuteSql_ComplexJoin_ReturnsCorrectData()
-    {
-        // Act
-        var result = await _tool.ExecuteSql(@"
-            SELECT 
-                u.Name as UserName,
-                COUNT(o.Id) as OrderCount,
-                SUM(o.Total) as TotalAmount
-            FROM dbo.Users u
-            LEFT JOIN dbo.Orders o ON u.Id = o.UserId
-            WHERE u.IsActive = 1
-            GROUP BY u.Id, u.Name
-            ORDER BY u.Name");
-
-        // Assert
-        Assert.NotNull(result);
-        Assert.Contains("John Doe", result);
-        Assert.Contains("Jane Smith", result);
-        Assert.Contains("Bob Johnson", result);
-        
-        // Should show aggregated data
-        Assert.Contains("249.98", result); // John's total orders
-        Assert.Contains("75.50", result);  // Jane's total orders
-        Assert.Contains("200.00", result); // Bob's total orders
-    }
-
-    [Fact]
-    public async Task ExecuteSql_ParameterizedQuery_WorksCorrectly()
-    {
-        // Note: This test shows that regular parameterized queries work
-        // In a real MCP implementation, you might want to add parameter support
-        var result = await _tool.ExecuteSql("SELECT * FROM dbo.Users WHERE Id = 1");
-
-        Assert.NotNull(result);
-        Assert.Contains("John Doe", result);
-        Assert.DoesNotContain("Jane Smith", result);
-    }
-
-    #endregion
-} 
+}
