@@ -12,7 +12,7 @@ public class SqlExecutionTool(ISqlConnectionFactory connectionFactory, ILogger<S
 {
     // Regex to detect valid T-SQL keywords at the beginning of queries
     private static readonly Regex ValidTSqlStartPattern = new(
-        @"^\s*(SELECT|INSERT|UPDATE|DELETE|WITH|CREATE|ALTER|DROP|GRANT|REVOKE|EXEC|EXECUTE|DECLARE|SET|USE|BACKUP|RESTORE|TRUNCATE|MERGE)\s+",
+        @"^\s*(SELECT|INSERT|UPDATE|DELETE|WITH|CREATE|ALTER|DROP|GRANT|REVOKE|EXEC|EXECUTE|DECLARE|SET|USE|BACKUP|RESTORE|TRUNCATE|MERGE|IF|BEGIN|WHILE|PRINT)\s+",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     [McpServerTool, Description(@"Execute T-SQL queries against the connected Microsoft SQL Server database. 
@@ -30,8 +30,8 @@ Supported operations:
 Examples of valid T-SQL:
 - SELECT * FROM Users WHERE Active = 1
 - INSERT INTO Products (Name, Price) VALUES ('Widget', 19.99)
-- UPDATE Customers SET Status = 'Active' WHERE ID = 123
-- CREATE TABLE Orders (ID int PRIMARY KEY, CustomerID int)
+- UPDATE Customers SET Status = 'Active' WHERE Id = 123
+- CREATE TABLE Orders (ID int PRIMARY KEY, CustomerId int)
 
 The query parameter must contain ONLY the T-SQL statement - no explanations, markdown, or other text.")]
     public async Task<string> ExecuteSql(
@@ -88,16 +88,23 @@ Please provide only the T-SQL statement without explanations or formatting.";
             await using var connection = await connectionFactory.CreateOpenConnectionAsync(cancellationToken);
             await using var command = new SqlCommand(query, connection);
             
-            // Determine if this is a SELECT query or a command
-            var isSelectQuery = trimmedQuery.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) ||
-                               trimmedQuery.StartsWith("WITH", StringComparison.OrdinalIgnoreCase);
+            // Determine if this query may return a result set. SELECT and WITH (CTEs)
+            // obviously do; EXEC/EXECUTE (stored procedures) and control-flow statements
+            // (IF/BEGIN/WHILE/PRINT) can as well, so route them through the reader path.
+            var isResultSetQuery = trimmedQuery.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) ||
+                                   trimmedQuery.StartsWith("WITH", StringComparison.OrdinalIgnoreCase) ||
+                                   trimmedQuery.StartsWith("EXEC", StringComparison.OrdinalIgnoreCase) ||
+                                   trimmedQuery.StartsWith("IF", StringComparison.OrdinalIgnoreCase) ||
+                                   trimmedQuery.StartsWith("BEGIN", StringComparison.OrdinalIgnoreCase) ||
+                                   trimmedQuery.StartsWith("WHILE", StringComparison.OrdinalIgnoreCase) ||
+                                   trimmedQuery.StartsWith("PRINT", StringComparison.OrdinalIgnoreCase);
 
-            if (isSelectQuery)
+            if (isResultSetQuery)
             {
-                // Handle SELECT queries - return data
+                // Handle queries that may return data - return the result set
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 var result = await FormatQueryResults(reader, cancellationToken);
-                logger.LogInformation("SELECT query executed successfully");
+                logger.LogInformation("Query executed successfully (result set)");
                 return result;
             }
             else
@@ -235,4 +242,4 @@ Please provide only the T-SQL statement without explanations or formatting.";
         
         return result.ToString();
     }
-} 
+}

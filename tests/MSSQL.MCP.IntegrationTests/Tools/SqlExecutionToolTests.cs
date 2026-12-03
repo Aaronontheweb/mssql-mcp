@@ -205,8 +205,6 @@ public class SqlExecutionToolTests(DatabaseTestFixture fixture) : IAsyncLifetime
 
     #endregion
 
-
-
     #region ListSchemas Tests
 
     [Fact]
@@ -306,4 +304,59 @@ public class SqlExecutionToolTests(DatabaseTestFixture fixture) : IAsyncLifetime
     }
 
     #endregion
-} 
+
+    #region EXEC and Control-Flow Regression Tests
+
+    [Fact]
+    public async Task ExecuteSql_ExecStoredProcedure_ReturnsResultSet()
+    {
+        // Regression test: EXEC was previously routed to ExecuteNonQueryAsync,
+        // which discards any result set the stored procedure returns.
+        await _tool.ExecuteSql("CREATE PROCEDURE dbo.McpExecTest AS SELECT 42 AS Answer");
+
+        var result = await _tool.ExecuteSql("EXEC dbo.McpExecTest");
+
+        Assert.Contains("Answer", result);
+        Assert.Contains("42", result);
+        Assert.DoesNotContain("Rows affected", result);
+
+        await _tool.ExecuteSql("DROP PROCEDURE dbo.McpExecTest");
+    }
+
+    [Fact]
+    public async Task ExecuteSql_ExecStoredProcedureWithoutResultSet_ReturnsSuccess()
+    {
+        // A stored procedure that performs DML but returns no result set
+        // should still report success.
+        await _tool.ExecuteSql("CREATE PROCEDURE dbo.McpExecNoResult AS INSERT INTO dbo.Users (Name, Email) VALUES ('exec-test', 'exec@test.com')");
+
+        var result = await _tool.ExecuteSql("EXEC dbo.McpExecNoResult");
+
+        Assert.Contains("successfully", result);
+
+        await _tool.ExecuteSql("DROP PROCEDURE dbo.McpExecNoResult");
+    }
+
+    [Fact]
+    public async Task ExecuteSql_IfBlockWithSelect_ReturnsResultSet()
+    {
+        // Regression test: IF/BEGIN/WHILE/PRINT were not in the allowed start
+        // keywords, and even when run their result sets were discarded.
+        var result = await _tool.ExecuteSql("IF 1 = 1 BEGIN SELECT 1 AS Number, 'in-if-block' AS Text END");
+
+        Assert.Contains("Number", result);
+        Assert.Contains("in-if-block", result);
+    }
+
+    [Fact]
+    public async Task ExecuteSql_IfBlockWithoutResultSet_ReturnsSuccess()
+    {
+        // A control-flow block that performs DML but returns no result set
+        // should report success.
+        var result = await _tool.ExecuteSql("IF 1 = 1 BEGIN INSERT INTO dbo.Users (Name, Email) VALUES ('if-test', 'if@test.com') END");
+
+        Assert.Contains("successfully", result);
+    }
+
+    #endregion
+}
